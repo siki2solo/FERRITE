@@ -5,15 +5,15 @@ import android.graphics.Bitmap
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
-import com.google.ai.edge.litertlm.Message
-import com.google.ai.edge.litertlm.MessageCallback
 import dev.ferrite.runtime.domain.engine.LocalAiEngine
 import dev.ferrite.runtime.domain.model.PreferredBackend
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -120,73 +120,86 @@ class LiteRtEngineImpl(
         val emittedAnyToken = AtomicBoolean(false)
         val fallbackTriggered = AtomicBoolean(false)
 
-        fun dispatchPrompt(targetEngine: Engine) {
-            val conversation = targetEngine.createConversation(
-                ConversationConfig(systemInstruction = Message.of(systemPrompt))
+        val payload: Contents = if (image != null) {
+            val stream = ByteArrayOutputStream()
+            image.compress(Bitmap.CompressFormat.JPEG, 85, stream)
+            Contents.of(
+                Content.ImageBytes(stream.toByteArray()),
+                Content.Text(userPrompt)
             )
-            activeConversation = conversation
-
-            val contents = mutableListOf<Content>()
-            if (image != null) {
-                val stream = ByteArrayOutputStream()
-                image.compress(Bitmap.CompressFormat.JPEG, 85, stream)
-                contents.add(Content.ImageBytes(stream.toByteArray()))
-            }
-            contents.add(Content.Text(userPrompt))
-
-            conversation.sendMessageAsync(
-                Message.of(contents),
-                object : MessageCallback {
-                    override fun onMessage(message: Message) {
-                        if (fallbackTriggered.get()) return
-                        val text = message.toString()
-                        if (text.isNotEmpty()) {
-                            emittedAnyToken.set(true)
-                            firstTokenSignal.complete(true)
-                            trySend(text)
-                        }
-                    }
-
-                    override fun onDone() {
-                        if (!fallbackTriggered.get()) {
-                            firstTokenSignal.complete(emittedAnyToken.get())
-                            close()
-                        }
-                    }
-
-                    override fun onError(throwable: Throwable) {
-                        if (allowGpuFallback && !emittedAnyToken.get() && fallbackTriggered.compareAndSet(false, true)) {
-                            Log.w(TAG, "GPU stream error; retrying on Backend.CPU()", throwable)
-                            firstTokenSignal.complete(false)
-                        } else {
-                            close(throwable)
-                        }
-                    }
-                }
-            )
+        } else {
+            Contents.of(userPrompt)
         }
 
-        val runnerJob = launch(engineDispatcher) {
+        suspend fun streamFromEngine(targetEngine: Engine, canFallbackOnError: Boolean) {
+            val conversation = withContext(engineDispatcher) {
+                targetEngine.createConversation(
+                    ConversationConfig(systemInstruction = Contents.of(systemPrompt))
+                ).also { activeConversation = it }
+            }
+
+            try {
+                conversation.sendMessageAsync(payload).collect { chunk ->
+                    if (fallbackTriggered.get()) return@collect
+                    val text = chunk.toString()
+                    if (text.isNotEmpty()) {
+                        emittedAnyToken.set(true)
+                        firstTokenSignal.complete(true)
+                        trySend(text)
+                    }
+                }
+                if (!fallbackTriggered.get()) {
+                    firstTokenSignal.complete(emittedAnyToken.get())
+                    close()
+                }
+            } catch (throwable: Throwable) {
+                if (canFallbackOnError && !emittedAnyToken.get() && fallbackTriggered.compareAndSet(false, true)) {
+                    Log.w(TAG, "GPU stream error; retrying on Backend.CPU()", throwable)
+                    firstTokenSignal.complete(false)
+                } else if (!fallbackTriggered.get()) {
+                    close(throwable)
+                }
+            }
+        }
+
+        val runnerJob = launch(Dispatchers.Default) {
             val currentEngine = engine ?: run {
                 close(IllegalStateException("LiteRT-LM engine not loaded"))
                 return@launch
             }
-            dispatchPrompt(currentEngine)
+
+            val streamJob = launch(Dispatchers.Default) {
+                streamFromEngine(currentEngine, canFallbackOnError = allowGpuFallback)
+            }
 
             if (allowGpuFallback) {
                 val gotFirstToken = withTimeoutOrNull(GPU_WATCHDOG_TIMEOUT_MS) {
                     firstTokenSignal.await()
                 } ?: false
 
-                if (!gotFirstToken && !emittedAnyToken.get() && fallbackTriggered.compareAndSet(false, true)) {
+                if (!gotFirstToken && !emittedAnyToken.get()) {
+                    fallbackTriggered.set(true)
                     Log.w(TAG, "LiteRT-LM GPU emitted 0 tokens within 3000ms; switching to Backend.CPU()")
                     lastFallbackNotice = "GPU watchdog timeout (3,000 ms, 0 tokens); switched to Backend.CPU()"
-                    val modelFile = loadedFile ?: return@launch
-                    releaseInternal()
-                    initEngineWithBackend(modelFile, Backend.CPU(), "CPU (Fallback)")
+                    runCatching { activeConversation?.cancelProcess() }
+                    streamJob.cancel()
+                    val modelFile = loadedFile ?: run {
+                        close(IllegalStateException("LiteRT-LM model file unavailable for CPU fallback"))
+                        return@launch
+                    }
+                    withContext(engineDispatcher) {
+                        releaseInternal()
+                        initEngineWithBackend(modelFile, Backend.CPU(), "CPU (Fallback)")
+                    }
                     fallbackTriggered.set(false)
-                    engine?.let { dispatchPrompt(it) }
+                    engine?.let { cpuEngine ->
+                        streamFromEngine(cpuEngine, canFallbackOnError = false)
+                    }
+                } else {
+                    streamJob.join()
                 }
+            } else {
+                streamJob.join()
             }
         }
 

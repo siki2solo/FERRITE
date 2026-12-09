@@ -147,8 +147,8 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
     implementation("androidx.camera:camera-view:$cameraXVersion")
 
-    // Room SQLite Vector RAG & Chat History
-    val roomVersion = "2.6.1"
+    // Room SQLite Vector RAG & Chat History (2.7.2 for KSP2 + ByteArrayWrapper + fallbackToDestructiveMigration(Boolean))
+    val roomVersion = "2.7.2"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
