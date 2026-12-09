@@ -58,6 +58,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")
+            pickFirsts += listOf("**/libonnxruntime.so", "**/libc++_shared.so")
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -132,11 +134,11 @@ dependencies {
 
     // On-Device AI Engines & Bundled Offline OCR
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.0")
+    implementation(files("libs/sherpa-onnx.aar"))
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     implementation("com.google.mediapipe:tasks-vision:0.10.21")
     implementation("com.google.mediapipe:tasks-text:0.10.21")
     implementation("com.google.mlkit:text-recognition:16.0.1")
-    implementation(files("libs/sherpa-onnx.aar"))
 
     // CameraX
     val cameraXVersion = "1.4.1"
