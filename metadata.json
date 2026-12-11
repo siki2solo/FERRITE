@@ -1,0 +1,8 @@
+{
+  "name": "Ferrite ASM Studio",
+  "description": "Standalone pitch-black AMOLED simulator, ARM64 NEON assembly workbench, and root-level Gradle/NDK r28 exporter for the ultra-lean Ferrite ASM Android runtime.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
